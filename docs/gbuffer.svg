@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" role="img" aria-labelledby="title desc">
+  <title id="title">gbuffer</title>
+  <desc id="desc">Generic Go buffering for batching, aggregation, and priority worker scheduling.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#071a2b"/>
+      <stop offset="1" stop-color="#0e5b6e"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="630" fill="url(#bg)"/>
+  <g fill="none" stroke="#5eead4" stroke-width="6" opacity=".8">
+    <rect x="120" y="210" width="180" height="90" rx="18"/>
+    <rect x="510" y="120" width="180" height="90" rx="18"/>
+    <rect x="510" y="330" width="180" height="90" rx="18"/>
+    <rect x="900" y="225" width="180" height="90" rx="18"/>
+    <path d="M300 255h210M600 210v120M690 255h210"/>
+  </g>
+  <g fill="#d1fae5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">
+    <text x="210" y="265" text-anchor="middle" font-size="28">Add</text>
+    <text x="600" y="175" text-anchor="middle" font-size="24">Batcher</text>
+    <text x="600" y="385" text-anchor="middle" font-size="24">Aggregator</text>
+    <text x="990" y="280" text-anchor="middle" font-size="23">WorkerPool</text>
+  </g>
+  <text x="120" y="510" fill="#fff" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="76" font-weight="700">gbuffer</text>
+  <text x="124" y="560" fill="#99f6e4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="28">Generic batching, aggregation, and priority work scheduling for Go</text>
+</svg>
