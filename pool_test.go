@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -88,5 +89,20 @@ func TestPriorityWorkerPoolCloseContext(t *testing.T) {
 	defer cancel()
 	if err := pool.Close(ctx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Close error = %v, want deadline", err)
+	}
+}
+
+func TestPriorityWorkerPoolCollectsAllJobErrors(t *testing.T) {
+	pool := NewPriorityWorkerPool(WithWorkers(1), WithQueueSize(10))
+	_ = pool.Submit(context.Background(), testJob{priority: 3, run: func() error { return errors.New("alpha") }})
+	_ = pool.Submit(context.Background(), testJob{priority: 2, run: func() error { return errors.New("beta") }})
+	_ = pool.Submit(context.Background(), testJob{priority: 1, run: func() error { return nil }})
+
+	err := pool.Close(context.Background())
+	if err == nil {
+		t.Fatal("want joined job errors, got nil")
+	}
+	if !strings.Contains(err.Error(), "alpha") || !strings.Contains(err.Error(), "beta") {
+		t.Fatalf("joined error missing entries: %v", err)
 	}
 }

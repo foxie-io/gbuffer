@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -121,5 +122,117 @@ func TestBatcherFlushInterval(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for interval flush")
+	}
+}
+
+func TestBatcherCloseWaitsForPooledFlush(t *testing.T) {
+	pool := NewPriorityWorkerPool(WithWorkers(1))
+	defer pool.Close(context.Background())
+
+	sinkStarted := make(chan struct{})
+	release := make(chan struct{})
+	sinkDone := false
+	b, err := NewBatcher[int](func(_ context.Context, batch []int) error {
+		close(sinkStarted)
+		<-release
+		sinkDone = true
+		return nil
+	}, WithBatchPool[int](pool), WithBatchSize[int](10))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := b.Add(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+
+	closeErr := make(chan error, 1)
+	go func() { closeErr <- b.Close(context.Background()) }()
+
+	select {
+	case <-sinkStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for pooled flush to start")
+	}
+	select {
+	case err := <-closeErr:
+		t.Fatalf("Close returned %v before sink finished", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case err := <-closeErr:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for Close")
+	}
+	if !sinkDone {
+		t.Fatal("sink did not run")
+	}
+}
+
+func TestBatcherFlushLoopReportsErrors(t *testing.T) {
+	errs := make(chan error, 4)
+	b, err := NewBatcher[int](func(_ context.Context, batch []int) error {
+		return errors.New("boom")
+	}, WithBatchSize[int](10), WithBatchFlushInterval[int](5*time.Millisecond), WithBatchOnError[int](func(err error) {
+		errs <- err
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close(context.Background())
+	if err := b.Add(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-errs:
+		if !strings.Contains(err.Error(), "boom") {
+			t.Fatalf("got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for flush-loop error callback")
+	}
+}
+
+func TestBatcherCloseConcurrentFlush(t *testing.T) {
+	for i := 0; i < 50; i++ {
+		var mu sync.Mutex
+		total := 0
+		pool := NewPriorityWorkerPool(WithWorkers(2))
+		b, err := NewBatcher[int](func(_ context.Context, batch []int) error {
+			mu.Lock()
+			total += len(batch)
+			mu.Unlock()
+			return nil
+		}, WithBatchPool[int](pool), WithBatchSize[int](10))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for j := 0; j < 5; j++ {
+			if err := b.Add(context.Background(), j); err != nil {
+				t.Fatal(err)
+			}
+		}
+		done := make(chan struct{})
+		go func() {
+			_ = b.Flush(context.Background())
+			close(done)
+		}()
+		if err := b.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		<-done
+		mu.Lock()
+		if total != 5 {
+			mu.Unlock()
+			t.Fatalf("iteration %d: total = %d, want 5", i, total)
+		}
+		mu.Unlock()
+		if err := pool.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

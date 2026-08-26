@@ -3,9 +3,9 @@ package gbuffer
 import (
 	"container/heap"
 	"context"
+	"errors"
 	"fmt"
 	"sync"
-	"sync/atomic"
 )
 
 type Job interface {
@@ -64,7 +64,7 @@ type PriorityWorkerPool struct {
 	seq       int64
 	queue     jobHeap
 	wg        sync.WaitGroup
-	errs      atomic.Value
+	jobErrs   []error
 }
 
 func NewPriorityWorkerPool(opts ...PoolOption) *PriorityWorkerPool {
@@ -80,6 +80,9 @@ func NewPriorityWorkerPool(opts ...PoolOption) *PriorityWorkerPool {
 	return p
 }
 
+// Submit enqueues a job as long as ctx is still live at enqueue time and the
+// queue is not full. The ctx is not propagated into job execution: jobs always
+// run with context.Background.
 func (p *PriorityWorkerPool) Submit(ctx context.Context, job Job) error {
 	if job == nil {
 		return ErrInvalidConfig
@@ -102,6 +105,9 @@ func (p *PriorityWorkerPool) Submit(ctx context.Context, job Job) error {
 	return nil
 }
 
+// Close stops accepting new jobs and waits for queued and running jobs to
+// finish, returning every collected job error joined into one error (errors.Join).
+// If ctx is cancelled first, it returns ctx.Err() while workers keep draining.
 func (p *PriorityWorkerPool) Close(ctx context.Context) error {
 	p.mu.Lock()
 	p.closed = true
@@ -118,10 +124,10 @@ func (p *PriorityWorkerPool) Close(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-done:
-		if err, _ := p.errs.Load().(error); err != nil {
-			return err
-		}
-		return nil
+		p.mu.Lock()
+		err := errors.Join(p.jobErrs...)
+		p.mu.Unlock()
+		return err
 	}
 }
 
@@ -140,7 +146,9 @@ func (p *PriorityWorkerPool) worker() {
 		p.mu.Unlock()
 
 		if err := item.job.Run(context.Background()); err != nil {
-			p.errs.Store(fmt.Errorf("run job: %w", err))
+			p.mu.Lock()
+			p.jobErrs = append(p.jobErrs, fmt.Errorf("run job: %w", err))
+			p.mu.Unlock()
 		}
 	}
 }

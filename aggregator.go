@@ -41,6 +41,14 @@ func WithAggregatorFlushInterval[K comparable, V any](d time.Duration) Aggregato
 	return func(a *Aggregator[K, V]) { a.flushInterval = d }
 }
 
+// WithAggregatorOnError installs a callback invoked for errors that occur
+// outside of explicit Flush calls (the periodic flush loop). A nil callback
+// drops errors. The callback runs on the flush loop goroutine: it must not
+// call Close or Flush on the same Aggregator, or it will deadlock.
+func WithAggregatorOnError[K comparable, V any](onError func(error)) AggregatorOption[K, V] {
+	return func(a *Aggregator[K, V]) { a.onError = onError }
+}
+
 type Aggregator[K comparable, V any] struct {
 	mu             sync.Mutex
 	sink           Sinker[map[K]V]
@@ -53,10 +61,16 @@ type Aggregator[K comparable, V any] struct {
 	priority       int
 	closed         bool
 	flushInterval  time.Duration
+	onError        func(error)
 	stop           chan struct{}
 	done           chan struct{}
+	inFlight       sync.WaitGroup
+	flushGate      sync.Mutex
 }
 
+// NewAggregator returns an Aggregator. combine must not call back into the
+// aggregator: it runs while the internal mutex is held and re-entrant Add or
+// Flush calls will deadlock.
 func NewAggregator[K comparable, V any](sink Sinker[map[K]V], combine Combiner[V], opts ...AggregatorOption[K, V]) (*Aggregator[K, V], error) {
 	if sink == nil || combine == nil {
 		return nil, ErrInvalidConfig
@@ -96,7 +110,12 @@ func (a *Aggregator[K, V]) Add(ctx context.Context, key K, value V) error {
 	return nil
 }
 
+// Flush drains aggregated values and delivers them to the sink (inline or via
+// the configured pool). Calls are serialized against Close so Close observes
+// every in-flight pooled job before returning.
 func (a *Aggregator[K, V]) Flush(ctx context.Context) error {
+	a.flushGate.Lock()
+	defer a.flushGate.Unlock()
 	payload, err := a.drain(ctx)
 	if err != nil || len(payload) == 0 {
 		return err
@@ -107,12 +126,19 @@ func (a *Aggregator[K, V]) Flush(ctx context.Context) error {
 		}
 		return nil
 	}
-	if err := a.pool.Submit(ctx, NewSinkJob(a.priority, payload, a.sink)); err != nil {
+	a.inFlight.Add(1)
+	job := trackedSinkJob[map[K]V]{job: NewSinkJob(a.priority, payload, a.sink), wg: &a.inFlight}
+	if err := a.pool.Submit(ctx, job); err != nil {
+		a.inFlight.Done()
 		return fmt.Errorf("submit aggregate job: %w", err)
 	}
 	return nil
 }
 
+// Close stops accepting items, waits for the periodic flush loop to exit,
+// performs a final flush, and then waits for all pooled flushes submitted
+// before Close started to finish running. If ctx is cancelled during the
+// final flush or the wait, ctx.Err() is returned.
 func (a *Aggregator[K, V]) Close(ctx context.Context) error {
 	a.mu.Lock()
 	if a.closed {
@@ -130,7 +156,21 @@ func (a *Aggregator[K, V]) Close(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	return a.Flush(ctx)
+	flushErr := a.Flush(ctx)
+
+	a.flushGate.Lock()
+	defer a.flushGate.Unlock()
+	flushed := make(chan struct{})
+	go func() {
+		a.inFlight.Wait()
+		close(flushed)
+	}()
+	select {
+	case <-flushed:
+		return flushErr
+	case <-ctx.Done():
+		return fmt.Errorf("wait pending flushes: %w", ctx.Err())
+	}
 }
 
 func (a *Aggregator[K, V]) drain(ctx context.Context) (map[K]V, error) {
@@ -157,7 +197,9 @@ func (a *Aggregator[K, V]) flushLoop() {
 		case <-a.stop:
 			return
 		case <-ticker.C:
-			_ = a.Flush(context.Background())
+			if err := a.Flush(context.Background()); err != nil && a.onError != nil {
+				a.onError(err)
+			}
 		}
 	}
 }
